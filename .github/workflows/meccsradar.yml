@@ -1,31 +1,28 @@
-name: NBA Meccsradar
+name: Élő várható pontok
 
 on:
   schedule:
-    - cron: "13,43 * * * *"     # félóránként
-  workflow_dispatch:            # kézi indítás: Actions → NBA Meccsradar → Run workflow
+    - cron: "27 */2 * * *"
+  workflow_dispatch:
   push:
     branches: [main]
-    paths: ["nba_meccsradar.py", ".github/workflows/**"]
+    paths: ["nba_meccsradar.py", ".github/workflows/elo-szamitas.yml"]
 
 permissions:
-  contents: write    # a data/ mappa visszaírása a repóba
-  pages: write
-  id-token: write
+  contents: write    # az "elo" ág felülírása
 
 concurrency:
-  group: meccsradar
-  cancel-in-progress: false
+  group: meccsradar-elo
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
-  build:
+  elo:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    environment:
-      name: github-pages
-      url: https://zoltanfarkasnemeth.github.io/NBA/
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main
 
       - uses: actions/setup-python@v6
         with:
@@ -35,60 +32,5 @@ jobs:
       - name: Függőségek
         run: pip install -r requirements.txt
 
-      # Újrafuttatáskor (Re-run) a GitHub a régi commitot tölti le. Ezért a data/ mappát
-      # mindig a main ág legfrissebb állapotából vesszük, különben régi adatokkal számolna.
-      - name: Legfrissebb adatok a main ágról
-        run: |
-          git fetch --depth=1 origin main
-          git checkout FETCH_HEAD -- data 2>/dev/null || echo "Még nincs data/ mappa a repóban."
-
-      - name: Elemzés és statikus oldal
-        run: python nba_meccsradar.py --build site --data data
-
-      # Akkor is lefut, ha az elemzés közben hiba volt: ami addig az adatbázisba került, az megmarad.
-      # Ha közben más futás már írt a repóba, a két adatbázist összefésüli, nem írja felül.
-      - name: Adatbázis és előzmények visszaírása
-        if: always()
-        run: |
-          [ -f data/meccsradar.db ] || { echo "Nincs adatbázis, nincs mit menteni."; exit 0; }
-          git config user.name "github-actions[bot]"
-          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          for i in 1 2 3 4 5; do
-            git fetch --depth=1 origin main
-            if git cat-file -e FETCH_HEAD:data/meccsradar.db 2>/dev/null; then
-              git show FETCH_HEAD:data/meccsradar.db > "$RUNNER_TEMP/remote.db"
-              python nba_meccsradar.py --data data --merge-db "$RUNNER_TEMP/remote.db"
-            fi
-            git reset -q FETCH_HEAD          # a main legfrissebb állapotára épül, csak a data/ változik
-            git add data
-            if git diff --cached --quiet; then
-              echo "Nincs változás a data/ mappában."
-              exit 0
-            fi
-            git commit -q -m "Adatfrissítés $(date -u +'%Y-%m-%d %H:%M') UTC"
-            if git push origin HEAD:main; then
-              exit 0
-            fi
-            echo "A push nem sikerült ($i. próba), újra..."
-            sleep $((i * 5))
-          done
-          echo "::error::Az adatbázist 5 próbálkozás után sem sikerült visszaírni."
-          exit 1
-
-      - uses: actions/configure-pages@v5
-
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: site
-
-      - id: deploy
-        uses: actions/deploy-pages@v4
-        continue-on-error: true
-
-      - name: Várakozás újrapróbálás előtt
-        if: steps.deploy.outcome == 'failure'
-        run: sleep 30
-
-      - name: Deploy (2. próba)
-        if: steps.deploy.outcome == 'failure'
-        uses: actions/deploy-pages@v4
+      - name: Folyamatos számolás
+        run: python -u nba_meccsradar.py --live elo --data data --minutes 335 --publish-every 300 --push-branch elo
