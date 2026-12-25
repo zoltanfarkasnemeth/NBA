@@ -6,7 +6,9 @@ NBA Meccsradar
 Az NBA következő 7 napjának meccseit elemzi: ki nyer, hány pontot dob a két
 csapat külön-külön és összesen. A becslés több forrásból áll össze:
 
-  * statisztikai modellek (ellenfél-korrigált erősség, szezonátlag, utolsó 10 meccs),
+  * hatékonyság-modell: támadó / védő / nettó rating (pont 100 támadásra) és tempó, ellenfél-korrigálva,
+  * Four Factors modell: eFG%, labdaeladás, támadólepattanó, büntető-arány,
+  * szezonátlag, utolsó 10 meccs,
   * pihenőnapok (back-to-back), sérültlista, a csapatokról szóló hírek hangulata,
   * fogadóirodák vonalai kulcs nélkül: ESPN, Pinnacle, DraftKings, Bovada, Unibet (Kambi),
     Action Network (FanDuel, BetMGM, Caesars, bet365…), FanDuel, Paf (Kambi), SportsbookReview,
@@ -25,6 +27,8 @@ Futtatás:
     python nba_meccsradar.py --demo              # kitalált adatok, internet nélkül
     python nba_meccsradar.py --port 9000 --no-browser
     python nba_meccsradar.py --build site --data data   # egyszeri futás, statikus oldal (GitHub Actions/Pages)
+    python nba_meccsradar.py --live elo --data data --minutes 335 --push-branch elo
+                                                 # folyamatos számolás, 5 percenként közzéteszi az eredményt
 
 Az Odds API kulcs környezeti változóból is jöhet:  ODDS_API_KEY=...
 
@@ -37,11 +41,14 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import csv
+import io
 import json
 import math
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import traceback
@@ -52,6 +59,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -83,6 +91,10 @@ CONFIG = {
     "half_life_days": 75,          # ennyi nap alatt feleződik egy meccs súlya
     "prev_season_weight": 0.5,     # az előző szezon meccsei ennyivel kisebb súlyt kapnak
     "ridge": 4.0,                  # visszahúzás az átlag felé (szezon elején fontos)
+    "level_half_life_days": 40,    # a ligaátlag (tempó, pontszint) ennyi nap alatt felejt: gyorsan követi az idei szintet
+    "box_max_per_run": 400,        # ennyi meccs részletes statisztikáját kéri le egyszerre az ESPN-től
+    "box_file": "box_scores.json", # meccsenkénti csapatstatisztikák gyorsítótára
+    "live_stale_s": 1200,          # ennél régebbi élő fájlt az oldal nem tekint élőnek
     "hca": 2.3,                    # hazai pálya előnye pontban, ha nincs elég adat a becsléséhez
     "b2b_pen": 1.8,                # back-to-back (előző nap is játszott) büntetés pontban
     "margin_sd": 12.5,             # a pontkülönbség szórása NBA-ben
@@ -98,11 +110,15 @@ TZ = ZoneInfo("Europe/Budapest")
 UA = "Mozilla/5.0 (NBA-Meccsradar)"
 SITE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 STATS_URL = "https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/statistics/byathlete"
+BOX_BULK_URL = ("https://github.com/sportsdataverse/sportsdataverse-data/releases/download/"
+                "espn_nba_team_boxscores/team_box_{season}.csv")
 ODDS_URL = "https://api.the-odds-api.com/v4/sports/basketball_nba/odds"
 ND = NormalDist()
 
 MODEL_NAMES = {
-    "rating": "Erősség-modell",
+    "eff": "Hatékonyság (ORtg/DRtg × tempó)",
+    "ff": "Four Factors",
+    "rating": "Pontalapú erősség",
     "season": "Szezonátlag",
     "form": "Forma (utolsó 10)",
     "stat": "Statisztika + sérülés/pihenő/hírek",
@@ -274,6 +290,93 @@ def player_value(ppg, mpg):
         return 1.0
     mpg = mpg or 0
     return float(min(6.0, max(0.0, 0.3 * (ppg - 6)) + 0.03 * max(mpg - 12, 0)))
+
+
+# ---------------------------------------------------------------------------
+# Fejlett csapatstatisztikák (a meccsek box score-jából)
+# ---------------------------------------------------------------------------
+BOX_KEYS = ["fgm", "fga", "tpm", "tpa", "ftm", "fta", "orb", "drb", "ast", "stl", "blk", "tov", "pf", "paint", "fast"]
+# ezeket becsüli a modell csapatonként, ellenféllel korrigálva
+EFF_KEYS = ["ortg", "pace", "efg", "tov", "orb", "ftr"]
+
+
+def box_from_espn(d):
+    """ESPN meccs-összefoglaló -> {csapat id: [BOX_KEYS szerinti számok]}."""
+    pairs = {"fieldGoalsMade-fieldGoalsAttempted": ("fgm", "fga"),
+             "threePointFieldGoalsMade-threePointFieldGoalsAttempted": ("tpm", "tpa"),
+             "freeThrowsMade-freeThrowsAttempted": ("ftm", "fta")}
+    single = {"offensiveRebounds": "orb", "defensiveRebounds": "drb", "assists": "ast", "steals": "stl",
+              "blocks": "blk", "fouls": "pf", "pointsInPaint": "paint", "fastBreakPoints": "fast"}
+    out = {}
+    for t in (d.get("boxscore") or {}).get("teams", []):
+        v = {}
+        for x in t.get("statistics", []):
+            nm, val = x.get("name"), str(x.get("displayValue") or "")
+            if nm in pairs and "-" in val:
+                a, b = val.split("-", 1)
+                v[pairs[nm][0]], v[pairs[nm][1]] = num(a), num(b)
+            elif nm in single:
+                v[single[nm]] = num(val)
+            elif nm == "totalTurnovers" or (nm == "turnovers" and "tov" not in v):
+                v["tov"] = num(val)
+        out[str((t.get("team") or {}).get("id"))] = [v.get(k) for k in BOX_KEYS]
+    return out
+
+
+def box_valid(row):
+    """A számoláshoz szükséges mezők megvannak-e (a festék / gyorsindítás hiányozhat)."""
+    return bool(row) and len(row) == len(BOX_KEYS) and all(x is not None for x in row[:13]) and row[1] >= 40
+
+
+def box_points(row):
+    return 2 * row[0] + row[2] + row[4]
+
+
+def ot_count(detail):
+    m = re.search(r"/(\d*)OT", detail or "")
+    return int(m.group(1) or 1) if m else 0
+
+
+def possessions(a, b):
+    """Támadások becsült száma egy meccsen (a két csapat átlaga)."""
+    def one(t, o):
+        orb_rate = t["orb"] / max(1.0, t["orb"] + o["drb"])
+        return t["fga"] + 0.44 * t["fta"] - 1.07 * orb_rate * (t["fga"] - t["fgm"]) + t["tov"]
+    return (one(a, b) + one(b, a)) / 2
+
+
+def _div(a, b, k=100.0):
+    return k * a / b if b else None
+
+
+def adv_stats(rows):
+    """rows: [(saját box dict, ellenfél box dict)], mindkettőben pts, poss, min is van. Összesítésből számol, nem átlagol."""
+    if not rows:
+        return {}
+    keys = BOX_KEYS + ["pts"]
+    T = {k: sum(r[0].get(k) or 0 for r in rows) for k in keys}
+    O = {k: sum(r[1].get(k) or 0 for r in rows) for k in keys}
+    poss, mins = sum(r[0]["poss"] for r in rows), sum(r[0]["min"] for r in rows)
+
+    def pie(x):
+        return (x["pts"] + x["fgm"] + x["ftm"] - x["fga"] - x["fta"] + x["drb"] + x["orb"] / 2 + x["ast"] + x["stl"]
+                + x["blk"] / 2 - x["pf"] - x["tov"])
+    ortg, drtg = _div(T["pts"], poss), _div(O["pts"], poss)
+    return {
+        "gp": len(rows), "ortg": ortg, "drtg": drtg, "net": ortg - drtg, "pace": 48 * poss / mins,
+        "efg": _div(T["fgm"] + 0.5 * T["tpm"], T["fga"]), "ts": _div(T["pts"], 2 * (T["fga"] + 0.44 * T["fta"])),
+        "tov": _div(T["tov"], poss), "orb": _div(T["orb"], T["orb"] + O["drb"]), "ftr": _div(T["ftm"], T["fga"]),
+        "o_efg": _div(O["fgm"] + 0.5 * O["tpm"], O["fga"]), "o_tov": _div(O["tov"], poss),
+        "drb": _div(T["drb"], T["drb"] + O["orb"]), "o_ftr": _div(O["ftm"], O["fga"]),
+        "reb": _div(T["orb"] + T["drb"], T["orb"] + T["drb"] + O["orb"] + O["drb"]),
+        "fgp": _div(T["fgm"], T["fga"]), "p2": _div(T["fgm"] - T["tpm"], T["fga"] - T["tpa"]), "p3": _div(T["tpm"], T["tpa"]),
+        "ftp": _div(T["ftm"], T["fta"]), "par3": _div(T["tpa"], T["fga"]), "o_p3": _div(O["tpm"], O["tpa"]),
+        "o_p2": _div(O["fgm"] - O["tpm"], O["fga"] - O["tpa"]),
+        "ast": _div(T["ast"], T["fgm"]), "ast_to": _div(T["ast"], T["tov"], 1.0), "stl": _div(T["stl"], poss),
+        "blk": _div(T["blk"], O["fga"] - O["tpa"]), "pf": _div(T["pf"], poss),
+        "paint": _div(T["paint"], poss), "fast": _div(T["fast"], poss), "o_paint": _div(O["paint"], poss),
+        "o_fast": _div(O["fast"], poss), "pie": _div(pie(T), pie(T) + pie(O)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +558,23 @@ class LiveSource:
             if pg.get("pages") and page >= int(pg["pages"]):
                 break
         return out
+
+    def box_bulk(self, season):
+        """Egy teljes szezon csapatstatisztikái egy fájlból (sportsdataverse, ESPN-adat, ESPN-meccsazonosítókkal)."""
+        body, _ = http_get(BOX_BULK_URL.format(season=season), timeout=60, headers={"Accept": "*/*"})
+        cols = {"fgm": "field_goals_made", "fga": "field_goals_attempted", "tpm": "three_point_field_goals_made",
+                "tpa": "three_point_field_goals_attempted", "ftm": "free_throws_made", "fta": "free_throws_attempted",
+                "orb": "offensive_rebounds", "drb": "defensive_rebounds", "ast": "assists", "stl": "steals",
+                "blk": "blocks", "tov": "total_turnovers", "pf": "fouls", "paint": "points_in_paint",
+                "fast": "fast_break_points"}
+        out = defaultdict(dict)
+        for r in csv.DictReader(io.StringIO(body.decode("utf-8"))):
+            out[r["game_id"]][r["team_id"]] = [num(r.get(cols[k])) for k in BOX_KEYS]
+        return dict(out)
+
+    def box_game(self, gid):
+        d, _ = get_json(SITE + "/summary", {"event": gid}, timeout=20)
+        return box_from_espn(d)
 
     def news(self, team):
         items = []
@@ -1174,6 +1294,29 @@ class DemoSource:
                         "ts": time.time() - float(self.rng.uniform(0, 7 * 86400))})
         return out
 
+    def box_bulk(self, season):
+        r = np.random.default_rng(5)
+        out = {}
+        for e in self.events:
+            if not e["status"]["type"]["completed"]:
+                continue
+            gm = {}
+            for c in e["competitions"][0]["competitors"]:
+                pts, tpm = int(c["score"]), int(r.integers(8, 18))
+                ftm = int(r.integers(11, 24))
+                ftm += (pts - tpm - ftm) % 2
+                fgm = (pts - tpm - ftm) // 2
+                fga = max(fgm + 25, int(r.normal(89, 4)))
+                gm[c["team"]["id"]] = [fgm, fga, tpm, tpm + int(r.integers(16, 26)), ftm, ftm + int(r.integers(2, 8)),
+                                       int(r.integers(6, 16)), int(r.integers(27, 40)), int(r.integers(18, 33)),
+                                       int(r.integers(4, 12)), int(r.integers(2, 9)), int(r.integers(8, 19)),
+                                       int(r.integers(14, 25)), int(r.integers(36, 60)), int(r.integers(6, 24))]
+            out[e["id"]] = gm
+        return out
+
+    def box_game(self, gid):
+        return {}
+
     def odds_sources(self):
         spec = [("Pinnacle", ["Pinnacle"]), ("DraftKings", ["DraftKings"]), ("FanDuel", ["FanDuel"]),
                 ("Bovada", ["Bovada"]), ("Unibet (Kambi)", ["Unibet"]), ("Paf (Kambi)", ["Paf"]),
@@ -1368,6 +1511,10 @@ class Engine:
         self.odds_events: list = []          # The Odds API
         self.odds_src: dict = {}             # kulcs nélküli források: név -> {events, ok, err, games, books}
         self.ratings = None
+        self.box: dict[str, dict] = {}       # meccs id -> {csapat id: [BOX_KEYS]}
+        self.eff = None                      # ellenfél-korrigált hatékonyság (fit_eff)
+        self.free_odds_done = False
+        self.load_box()
         self.sched: dict[str, list] = {}
         self.status = {"phase": "Indulás…", "mode": src.name, "last_sched": None, "last_inj": None,
                        "last_news": None, "last_odds": None, "odds_left": None, "news_done": 0, "n": 30,
@@ -1460,6 +1607,173 @@ class Engine:
                         "o": {t: float(x[2 + ix[t]]) for t in tids},
                         "d": {t: float(x[2 + n + ix[t]]) for t in tids}, "n_games": len(games)}
 
+    # ----- fejlett statisztikák -----
+    def load_box(self):
+        try:
+            c = json.loads(Path(self.cfg["box_file"]).read_text(encoding="utf-8"))
+            if c.get("keys") == BOX_KEYS:
+                self.box = c["games"]
+        except Exception:
+            pass          # nincs még fájl, vagy sérült: újra letölti
+
+    def save_box(self):
+        p = Path(self.cfg["box_file"])
+        tmp = p.with_suffix(".tmp")
+        with self.dlock:
+            games = {k: self.box[k] for k in sorted(self.box)}
+        lines = ",\n".join(f"{json.dumps(k)}:{json.dumps(clean(v), separators=(',', ':'))}" for k, v in games.items())
+        tmp.write_text(f'{{"keys":{json.dumps(BOX_KEYS)},"games":{{\n{lines}\n}}}}', encoding="utf-8")
+        tmp.replace(p)    # megszakadt írás ne hagyjon félkész fájlt
+
+    def _box_ok(self, g, bx):
+        if not bx or not (box_valid(bx.get(g["home"])) and box_valid(bx.get(g["away"]))):
+            return False
+        same = box_points(bx[g["home"]]) == g["hs"] and box_points(bx[g["away"]]) == g["as"]
+        return same or time.time() - g["ts"] > 2 * 86400     # friss meccsnél meg kell egyeznie a végeredménnyel
+
+    def refresh_box(self):
+        """A hiányzó meccsek statisztikája: sok hiánynál szezonfájlból, a maradék meccsenként az ESPN-től."""
+        with self.dlock:
+            miss = [g for g in self.games.values() if g["completed"] and g["stype"] in (2, 3)
+                    and g["hs"] is not None and g["id"] not in self.box
+                    and all(self.teams.get(g[k], {}).get("nba") for k in ("home", "away"))]    # All-Star nélkül
+        if not miss:
+            return 0
+        got = {}
+        if len(miss) > 40:
+            for season in sorted({g["season"] for g in miss}):
+                try:
+                    bulk = self.src.box_bulk(season)
+                except Exception as e:
+                    self.err(f"Szezonstatisztika {season}: {str(e)[:80]}")
+                    continue
+                for g in miss:
+                    if self._box_ok(g, bulk.get(g["id"])):
+                        got[g["id"]] = {t: bulk[g["id"]][t] for t in (g["home"], g["away"])}
+        rest = sorted((g for g in miss if g["id"] not in got), key=lambda g: -g["ts"])[:self.cfg["box_max_per_run"]]
+
+        def one(g):
+            try:
+                return g, self.src.box_game(g["id"]), None
+            except Exception as e:
+                return g, None, str(e)[:80]
+        fails = []
+        if rest:
+            with ThreadPoolExecutor(6) as ex:
+                for g, bx, er in ex.map(one, rest):
+                    if self._box_ok(g, bx):
+                        got[g["id"]] = {t: bx[t] for t in (g["home"], g["away"])}
+                    elif time.time() - g["ts"] < 3 * 86400:
+                        fails.append(er or "hiányos adat")
+        if fails:
+            self.err(f"Meccsstatisztika: {len(fails)} meccsé még nem elérhető ({fails[-1]})")
+        if got:
+            with self.dlock:
+                self.box.update(got)
+            self.save_box()
+        return len(got)
+
+    def box_rows(self):
+        """Minden meccsre, amelyhez van statisztika: (meccs, hazai dict, vendég dict)."""
+        with self.dlock:
+            games = [g for g in self.games.values() if g["completed"] and g["stype"] in (2, 3)
+                     and g["hs"] is not None and g["id"] in self.box]
+            box = dict(self.box)
+        out = []
+        for g in sorted(games, key=lambda g: g["ts"]):
+            b = box[g["id"]]
+            if g["home"] not in b or g["away"] not in b:
+                continue
+            h, a = dict(zip(BOX_KEYS, b[g["home"]])), dict(zip(BOX_KEYS, b[g["away"]]))
+            h["pts"], a["pts"] = g["hs"], g["as"]
+            poss, mins = possessions(h, a), 48 + 5 * ot_count(g["detail"])
+            for x in (h, a):
+                x["poss"], x["min"] = poss, mins
+            out.append((g, h, a))
+        return out
+
+    def fit_eff(self):
+        """Támadó/védő hatékonyság, tempó és a Four Factors ellenféllel, hazai pályával és frissességgel korrigálva."""
+        data = self.box_rows()
+        if len(data) < 60:
+            self.eff = None
+            return
+        tids = sorted({t for g, *_ in data for t in (g["home"], g["away"])})
+        ix = {t: i for i, t in enumerate(tids)}
+        n, m = len(tids), 2 * len(data)
+        A, Y, w, wl = np.zeros((m, 2 + 2 * n)), np.zeros((m, len(EFF_KEYS))), np.zeros(m), np.zeros(m)
+        now, cur = time.time(), season_of(datetime.now(TZ).date())
+        for k, (g, h, a) in enumerate(data):
+            age = max(0.0, now - g["ts"]) / 86400
+            old = g["season"] < cur
+            hv = 0.0 if g["neutral"] else 1.0
+            for r, x, o, tx, to, sv in ((2 * k, h, a, g["home"], g["away"], hv), (2 * k + 1, a, h, g["away"], g["home"], -hv)):
+                A[r, 0], A[r, 1], A[r, 2 + ix[tx]], A[r, 2 + n + ix[to]] = 1, sv, 1, 1
+                Y[r] = [100 * x["pts"] / x["poss"], 48 * x["poss"] / x["min"], (x["fgm"] + 0.5 * x["tpm"]) / x["fga"],
+                        x["tov"] / x["poss"], x["orb"] / max(1, x["orb"] + o["drb"]), x["ftm"] / x["fga"]]
+                w[r] = 0.5 ** (age / self.cfg["half_life_days"]) * (self.cfg["prev_season_weight"] if old else 1.0)
+                wl[r] = 0.5 ** (age / self.cfg["level_half_life_days"]) * (0.05 if old else 1.0)
+        L = np.full(2 + 2 * n, self.cfg["ridge"])
+        L[:2] = 1e-6
+        Aw = A * w[:, None]
+        X = np.linalg.solve(A.T @ Aw + np.diag(L), Aw.T @ Y)
+        X[0] += (wl[:, None] * (Y - A @ X)).sum(0) / (wl.sum() + 20)      # ligaszint a friss meccsekhez igazítva
+        # hány pontot ér egy-egy tényező: ORtg ~ eFG + labdaeladás + támadólepattanó + büntető
+        F, sw = np.c_[np.ones(m), Y[:, 2:]], np.sqrt(w)
+        beta = np.linalg.lstsq(F * sw[:, None], Y[:, 0] * sw, rcond=None)[0]
+        self.eff = {"mu": X[0], "hca": X[1], "o": {t: X[2 + ix[t]] for t in tids},
+                    "d": {t: X[2 + n + ix[t]] for t in tids}, "beta": beta, "n": len(data)}
+
+    def eff_expect(self, h, a, neutral):
+        """Várható támadó rating, tempó és pont mindkét csapatra (sérülés, pihenő, piac nélkül)."""
+        E = self.eff
+        if not E or h not in E["o"] or a not in E["o"]:
+            return None
+        hv = 0.0 if neutral else 1.0
+        qh = E["mu"] + hv * E["hca"] + E["o"][h] + E["d"][a]
+        qa = E["mu"] - hv * E["hca"] + E["o"][a] + E["d"][h]
+        pace = float(qh[1] + qa[1]) / 2
+        ffh, ffa = (float(E["beta"][0] + E["beta"][1:] @ q[2:]) for q in (qh, qa))
+        return {"pace": pace, "ortg_h": float(qh[0]), "ortg_a": float(qa[0]), "ff_h": ffh, "ff_a": ffa}
+
+    def team_adv(self):
+        """Csapatonként a szezon összes fejlett mutatója, a ligabeli helyezésekkel."""
+        cur = season_of(datetime.now(TZ).date())
+        per = defaultdict(list)
+        for g, h, a in self.box_rows():
+            per[g["home"]].append((g, h, a, True))
+            per[g["away"]].append((g, a, h, False))
+        out = {}
+        for tid, lst in per.items():
+            if not self.teams.get(tid, {}).get("nba"):
+                continue
+            reg = [x for x in lst if x[0]["season"] == cur and x[0]["stype"] == 2]
+            lab = season_label(cur)
+            if len(reg) < 3:
+                reg = [x for x in lst if x[0]["season"] == cur - 1 and x[0]["stype"] == 2]
+                lab = season_label(cur - 1) + " (előző)"
+            s = adv_stats([(x[1], x[2]) for x in reg])
+            if not s:
+                continue
+            s["label"] = lab
+            l10 = adv_stats([(x[1], x[2]) for x in lst[-10:]])
+            s.update({"l10_ortg": l10["ortg"], "l10_drtg": l10["drtg"], "l10_net": l10["net"], "l10_pace": l10["pace"]})
+            for key, home in (("net_h", True), ("net_a", False)):
+                s[key] = adv_stats([(x[1], x[2]) for x in reg if x[3] == home and not x[0]["neutral"]]).get("net")
+            if self.eff and tid in self.eff["o"]:
+                E = self.eff
+                s["adj_o"], s["adj_d"] = float(E["mu"][0] + E["o"][tid][0]), float(E["mu"][0] + E["d"][tid][0])
+                s["adj_net"] = s["adj_o"] - s["adj_d"]
+                s["adj_pace"] = float(E["mu"][1] + E["o"][tid][1] + E["d"][tid][1])
+            out[tid] = s
+        low = {"drtg", "adj_d", "tov", "o_efg", "o_ftr", "o_p3", "o_p2", "pf", "o_paint", "o_fast", "l10_drtg"}
+        for k in {k for s in out.values() for k, v in s.items() if isinstance(v, float)}:
+            vals = sorted((s[k] for s in out.values() if s.get(k) is not None), reverse=k not in low)
+            for s in out.values():
+                if s.get(k) is not None:
+                    s.setdefault("rank", {})[k] = vals.index(s[k]) + 1
+        return out
+
     def refresh_injuries(self):
         try:
             lst = self.src.injuries()
@@ -1519,6 +1833,8 @@ class Engine:
                 self.status["last_sched"] = now_str()
                 if self.n_completed() != before:
                     self.fit_ratings()
+                if self.refresh_box():
+                    self.fit_eff()
                 self.compute()
             except Exception as e:
                 self.err(f"Menetrend-frissítés: {e}")
@@ -1552,6 +1868,7 @@ class Engine:
                 self.err(f"Szorzók – {name}: {str(e)[:80]}")
             with self.dlock:
                 self.odds_src[name] = rec
+        self.free_odds_done = True
         self.compute()
 
     def free_odds_loop(self):
@@ -1738,6 +2055,10 @@ class Engine:
         R = self.ratings
         hca = 0.0 if g["neutral"] else (R["hca"] if R else cfg["hca"])
         models = {}
+        ex = self.eff_expect(h, a, g["neutral"])
+        if ex:
+            models["eff"] = mk_pred(ex["pace"] * ex["ortg_h"] / 100, ex["pace"] * ex["ortg_a"] / 100, sd_m)
+            models["ff"] = mk_pred(ex["pace"] * ex["ff_h"] / 100, ex["pace"] * ex["ff_a"] / 100, sd_m)
         if R and h in R["o"] and a in R["o"]:
             models["rating"] = mk_pred(R["mu"] + hca / 2 + R["o"][h] + R["d"][a],
                                        R["mu"] - hca / 2 + R["o"][a] + R["d"][h], sd_m)
@@ -1745,7 +2066,8 @@ class Engine:
         for key, pf, pa in (("season", "pf", "pa"), ("form", "l10_pf", "l10_pa")):
             if th and ta and th.get(pf) is not None and ta.get(pf) is not None:
                 models[key] = mk_pred((th[pf] + ta[pa]) / 2 + hca / 2, (ta[pf] + th[pa]) / 2 - hca / 2, sd_m)
-        W = {"rating": 0.6, "season": 0.2, "form": 0.2}
+        # súlyok: 1769 meccsen visszamérve; box score nélkül a régi, pontalapú keverék marad
+        W = {"eff": 0.4, "ff": 0.4, "season": 0.1, "form": 0.1} if ex else {"rating": 0.6, "season": 0.2, "form": 0.2}
         av = [k for k in W if k in models]
         factors = []
         if av:
@@ -1867,7 +2189,7 @@ class Engine:
                         b["mev_under"] = (1 - po) * b["under"] - 1
         pw = max(p, 1 - p)
         conf ="Bizonytalan (előszezon)" if pre else ("Erős esély" if pw >= 0.72 else "Valószínű" if pw >= 0.6 else "Kiegyenlített")
-        return {"models": models, "final": final, "factors": factors, "market": market, "books": books,
+        return {"models": models, "exp": ex, "final": final, "factors": factors, "market": market, "books": books,
                 "conf": conf, "sd_m": sd_m, "sd_t": sd_t}
 
     # ----- teljes újraszámolás -----
@@ -1894,6 +2216,7 @@ class Engine:
             sched[g["away"]].append(g["ts"])
         self.sched = {k: sorted(v) for k, v in sched.items()}
         TS = self.team_stats(games)
+        ADV = self.team_adv()
         odx = defaultdict(list)
         for ev in odds_events:
             odx[(ev["home"], ev["away"])].append(ev)
@@ -1950,7 +2273,7 @@ class Engine:
                 "day_label": hu_day(ud), "state": g["state"], "detail": g["detail"], "pre": g["stype"] == 1,
                 "home": {k: th[k] for k in ("id", "abbr", "name", "short", "logo")},
                 "away": {k: ta[k] for k in ("id", "abbr", "name", "short", "logo")},
-                "hs": g["hs"], "as": g["as"], "models": pr["models"], "final": f, "conf": pr["conf"],
+                "hs": g["hs"], "as": g["as"], "models": pr["models"], "exp": pr["exp"], "final": f, "conf": pr["conf"],
                 "market": pr["market"], "books": pr["books"], "factors": pr["factors"], "hit": hit,
                 "rest_h": self.rest_days(g["home"], g), "rest_a": self.rest_days(g["away"], g),
                 "inj_h": self.inj_impact(g["home"], injuries)[1], "inj_a": self.inj_impact(g["away"], injuries)[1],
@@ -2011,6 +2334,7 @@ class Engine:
             nxt = next((g for g in out_games if g["state"] == "pre" and tid in (g["home"]["id"], g["away"]["id"])), None)
             teams.append({"id": tid, "abbr": t["abbr"], "name": t["name"], "logo": t["logo"], **s,
                           "o": o, "d": d, "net": (o - d) if o is not None else None,
+                          "adv": ADV.get(tid),
                           "inj_pts": imp, "inj_n": len(rows), "news_s": nw.get("score"), "news_n": nw.get("n", 0),
                           "next": (f"{nxt['away']['abbr']} @ {nxt['home']['abbr']} · {nxt['time']}" if nxt else None)})
         ranked = sorted([t for t in teams if t["net"] is not None], key=lambda t: -t["net"])
@@ -2026,8 +2350,9 @@ class Engine:
 
         state = {
             "status": {**self.status, "phase": "Fut", "errors": list(self.status["errors"]), "computed": now_str(),
+                       "computed_ts": time.time(), "n_box": self.eff["n"] if self.eff else 0,
                        "n_games": self.ratings["n_games"] if self.ratings else 0},
-            "config": {k: self.cfg[k] for k in ("days_ahead", "market_weight", "value_edge", "b2b_pen", "margin_sd")},
+            "config": {k: self.cfg[k] for k in ("days_ahead", "live_stale_s", "market_weight", "value_edge", "b2b_pen", "margin_sd")},
             "hca": self.ratings["hca"] if self.ratings else self.cfg["hca"],
             "mu": self.ratings["mu"] if self.ratings else None, "has_odds_key": bool(self.cfg["odds_api_key"]),
             "sources": [{"name": "ESPN", "ok": self.status.get("last_sched"), "err": None, "games": espn_games,
@@ -2103,6 +2428,7 @@ class Engine:
             c = json.loads((Path(data_dir) / "games.json").read_text(encoding="utf-8"))
         except Exception:
             return
+        # a be nem fejezett meccs állapota elavult lehet, azt úgyis újra letölti
         self.games = {g["id"]: g for g in c.get("games", [])}
         self.teams.update({t["id"]: t for t in c.get("teams", [])})
         self.odds_events = c.get("odds_events", [])
@@ -2126,6 +2452,8 @@ class Engine:
             ("Csapatok", lambda: self.teams.update(self.src.teams())),
             ("Menetrend és eredmények", self.load_history),
             ("Erősségi modell", self.fit_ratings),
+            ("Meccsstatisztikák (box score)", self.refresh_box),
+            ("Hatékonyság-modell (ORtg/DRtg, Four Factors)", self.fit_eff),
             ("Sérültlista", self.refresh_injuries),
             ("Játékosstatisztika", self.refresh_stats),
             ("The Odds API", self.refresh_odds),
@@ -2164,6 +2492,9 @@ class Engine:
             self.status["last_sched"] = now_str()
             self.status["phase"] = "Erősségi modell illesztése…"
             self.fit_ratings()
+            self.status["phase"] = "Meccsstatisztikák (ORtg, DRtg, tempó)…"
+            self.refresh_box()
+            self.fit_eff()
             self.status["phase"] = "Sérültlista…"
             self.refresh_injuries()
             self.build_matchers()
@@ -2234,6 +2565,8 @@ display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center}
 header h1{font-size:17px;margin:0;font-weight:700}
 .chip{background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12.5px;color:var(--mute)}
 .chip b{color:var(--ink);font-weight:600}
+.chip b.pos{color:var(--pos)}.chip b.neg{color:var(--neg)}.chip b.mute{color:var(--mute)}
+section{scroll-margin-top:96px}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--acc);margin-right:6px;animation:p 2s infinite}
 @keyframes p{50%{opacity:.3}}
 nav{display:flex;gap:4px;margin-left:auto;flex-wrap:wrap}
@@ -2283,6 +2616,9 @@ tbody tr.ck{cursor:pointer}tbody tr.ck:hover{background:var(--acc2)}
 tr:last-child td{border-bottom:none}
 td.wrap{white-space:normal;min-width:200px}
 td img{width:20px;height:20px;vertical-align:middle;margin-right:6px}
+.tall{max-height:62vh;overflow:auto}.big{font-size:16px;font-weight:700}
+.stick td:first-child,.stick th:first-child{position:sticky;left:0;background:var(--card);z-index:1}
+.rk{color:var(--mute);font-size:11px;margin-left:4px}
 .ev{display:block;font-size:11px}
 .kpi{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin-bottom:12px}
 .kpi div{background:var(--bg);border-radius:8px;padding:8px 10px}
@@ -2305,19 +2641,20 @@ footer{max-width:1320px;margin:0 auto;padding:6px 16px 30px;font-size:12px;color
 <header>
   <h1>NBA Meccsradar</h1>
   <span class="chip" id="st"><span class="dot"></span>betöltés…</span>
+  <span class="chip" id="live" hidden></span>
   <span class="chip">Hazai előny: <b id="hca">–</b></span>
-  <nav><a href="#games">Meccsek</a><a href="#value">Értékes szorzók</a><a href="#teams">Csapatok</a><a href="#inj">Sérültek</a><a href="#feed">Hírek</a><a href="#acc">Pontosság</a></nav>
+  <nav><a href="#exp">Várható pontok</a><a href="#games">Meccsek</a><a href="#value">Értékes szorzók</a><a href="#teams">Csapatok</a><a href="#adv">Fejlett statisztika</a><a href="#inj">Sérültek</a><a href="#feed">Hírek</a><a href="#acc">Pontosság</a></nav>
 </header>
 <main id="app"><div class="load">Adatok letöltése… az első indulás 1–2 percig tarthat (két szezon eredményei).</div></main>
 <footer>
 Ez szabályalapú elemzés, nem fogadási tanács. A sportfogadás pénzvesztéssel jár, a fogadóirodák vonalai hosszú távon pontosabbak
 az egyszerű statisztikai modelleknél. Csak 18 év felett, és csak olyan összeggel, amelynek elvesztése nem okoz gondot.
-Adatforrás: ESPN (menetrend, eredmények, sérültlista); hírek: 22 amerikai NBA-portál (ESPN, The Athletic, CBS, Yahoo, NBA.com, Bleacher Report, Fox, NBC, SI, USA Today, The Ringer, Sporting News, SB Nation, RotoWire, Hoops Rumors, HoopsHype, RealGM, ClutchPoints, NY Post stb.) és Google News; szorzók: ESPN, Pinnacle, DraftKings, FanDuel, Bovada, Unibet, Paf, Action Network, SportsbookReview (bet365, BetMGM, Caesars, BetRivers, Fanatics…), Polymarket és Kalshi előrejelző piac, opcionálisan The Odds API. A szorzóforrások nem hivatalos nyilvános végpontok, bármikor megváltozhatnak.
+Adatforrás: ESPN (menetrend, eredmények, sérültlista, meccsstatisztika), sportsdataverse (szezonstatisztika); hírek: 22 amerikai NBA-portál (ESPN, The Athletic, CBS, Yahoo, NBA.com, Bleacher Report, Fox, NBC, SI, USA Today, The Ringer, Sporting News, SB Nation, RotoWire, Hoops Rumors, HoopsHype, RealGM, ClutchPoints, NY Post stb.) és Google News; szorzók: ESPN, Pinnacle, DraftKings, FanDuel, Bovada, Unibet, Paf, Action Network, SportsbookReview (bet365, BetMGM, Caesars, BetRivers, Fanatics…), Polymarket és Kalshi előrejelző piac, opcionálisan The Odds API. A szorzóforrások nem hivatalos nyilvános végpontok, bármikor megváltozhatnak.
 <div id="errs" class="err"></div>
 </footer>
 <dialog id="dlg"><div class="dh"><div id="dt"></div><button onclick="dlg.close()">Bezárás</button></div><div class="db" id="dbody"></div></dialog>
 <script>
-let S=null,built=false,day='',tsK='net',tsD=-1,onlyVal=false;
+let S=null,built=false,advK='adj_net',advD=-1,advG='eff',day='',tsK='net',tsD=-1,onlyVal=false;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const nf=(x,d=0)=>x==null?'–':Number(x).toLocaleString('hu-HU',{minimumFractionDigits:d,maximumFractionDigits:d});
@@ -2329,8 +2666,14 @@ const confB=c=>{const k={'Erős esély':'b-strong','Valószínű':'b-mid','Kiegy
 const evc=(price,ev)=>price==null?'–':`${nf(price,2)}${ev==null?'':`<span class="ev ${ev>=S.config.value_edge?'pos':ev<0?'mute':''}">EV ${sg(ev*100,1)}%</span>`}`;
 
 async function load(){
-  try{S=await (await fetch(window.STATIC?'state.json?t='+Date.now():'/api/state',{cache:'no-store'})).json();}
-  catch(e){$('#st').textContent=window.STATIC?'Az adatfájl (state.json) még nem készült el':'Nincs kapcsolat a Python szerverrel';return;}
+  const get=async u=>{const r=await fetch(u,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json();};
+  try{
+    if(window.STATIC){   // a félórás oldal és a folyamatos számolás közül a frissebbet mutatja
+      const c=(await Promise.allSettled(['state.json?t='+Date.now(),window.LIVE_URL].filter(Boolean).map(get))).filter(x=>x.status==='fulfilled'&&x.value.status).map(x=>x.value);
+      if(!c.length)throw new Error('nincs adat');
+      S=c.reduce((a,b)=>((b.status.computed_ts||0)>(a.status.computed_ts||0)&&b.games)||!a.games?b:a);
+    }else S=await get('/api/state');
+  }catch(e){$('#st').textContent=window.STATIC?'Az adatfájl (state.json) még nem készült el':'Nincs kapcsolat a Python szerverrel';return;}
   try{render();}catch(e){console.error(e);}
 }
 function render(){
@@ -2338,13 +2681,18 @@ function render(){
   $('#st').innerHTML=`<span class="dot"></span>${window.STATIC?`Utolsó frissítés: <b>${esc(st.computed||'–')}</b> · `:''}${esc(st.mode||'')} · menetrend: <b>${esc(st.last_sched||'–')}</b> · sérültek: ${esc(st.last_inj||'–')} · hírek ${st.news_done||0}/${st.n||0}${st.last_odds?` · szorzók: ${esc(st.last_odds)}${st.odds_left?` (${esc(st.odds_left)} kredit maradt)`:''}`:''}`;
   $('#errs').innerHTML=(st.errors||[]).map(esc).join('<br>');
   if(!S.games){$('#app').innerHTML=`<div class="load">${esc(st.phase||'Betöltés…')}</div>`;return;}
+  if(window.STATIC){const age=Date.now()/1000-(st.computed_ts||0);$('#live').hidden=false;
+    $('#live').innerHTML=st.live&&age<S.config.live_stale_s?'<b class="pos">● folyamatos számolás</b>':'félórás frissítés';}
   $('#hca').textContent=nf(S.hca,1)+' pont';
   if(!built)build();
-  renderGames();renderValue();renderTeams();renderInj();renderFeed();renderAcc();
+  renderExp();renderGames();renderValue();renderTeams();renderAdv();renderInj();renderFeed();renderAcc();
 }
 function build(){
   built=true;
   $('#app').innerHTML=`
+  <section id="exp"><h2>Várható pontok a meccsek előtt</h2>
+   <div class="sub">Csapatonként és összesen, a kezdésig folyamatosan újraszámolva. A végső becslés: ${Math.round(S.config.market_weight*100)}% fogadóirodai vonal, a többi statisztika (ORtg, DRtg, tempó, Four Factors, forma, sérülés, pihenő). A „Csak statisztika” oszlop a fogadóirodák nélkül számolt összpont.</div>
+   <div class="tw tall"><table><thead><tr><th class="l">Kezdés</th><th class="l">Vendég</th><th>Várható pont</th><th class="l">Hazai</th><th>Várható pont</th><th>Összesen</th><th>Csak statisztika</th><th>Irodai O/U</th><th>Várható tempó</th><th>ORtg vendég / hazai</th><th class="l">Esélyesebb</th></tr></thead><tbody id="etb"></tbody></table></div></section>
   <section id="games"><h2>Következő ${S.config.days_ahead} nap meccsei</h2>
    <div class="sub">Az időpontok magyar idő szerint, a napok amerikai játéknap szerint csoportosítva. A becsült pontszám a végső becslés: statisztika (sérülés, pihenő, hírek beszámítva) és a fogadóirodák vonala ${Math.round(S.config.market_weight*100)}% súllyal. Kattints egy meccsre a részletekért.</div>
    <div class="tools" id="srcs"></div><div id="gwarn"></div><div class="tools tabs" id="days"></div><div class="grid g3" id="glist"></div></section>
@@ -2356,6 +2704,10 @@ function build(){
    <div class="tw"><table><thead><tr><th data-k="rank">#</th><th class="l" data-k="name">Csapat</th><th data-k="w">Mérleg</th><th data-k="pf">Dobott</th><th data-k="pa">Kapott</th>
    <th data-k="o">Támadás</th><th data-k="d">Védekezés</th><th data-k="net">Nettó</th><th data-k="l10_w">Utolsó 10</th><th data-k="streak">Sorozat</th>
    <th data-k="inj_pts">Sérülés-hatás</th><th data-k="news_s">Hírek</th><th class="l">Következő meccs</th></tr></thead><tbody id="ttb"></tbody></table></div></section>
+  <section id="adv"><h2>Fejlett csapatstatisztikák</h2>
+   <div class="sub">A meccsek box score-jából számolva, 100 támadásra vetítve; a szürke szám a ligabeli helyezés. A „korrigált” érték az ellenfelek erősségét és a hazai pályát is figyelembe veszi, a friss meccsek többet számítanak: ebből készül a becslés. A támadásszám becsült, ezért az NBA.com értékeitől kissé eltérhet.</div>
+   <div class="tools tabs" id="atabs"></div>
+   <div class="tw tall stick"><table><thead id="ahd"></thead><tbody id="abd"></tbody></table></div></section>
   <section id="inj"><h2>Sérültlista</h2>
    <div class="sub">Hatás: hány ponttal gyengíti a csapatot a becslés szerint (a játékos pont- és percátlagából, a státusz valószínűségével szorozva). A 30 napnál régebbi hiányok csak 30%-kal számítanak, mert azokat az eredmények már tartalmazzák.</div>
    <div class="tw"><table><thead><tr><th class="l">Csapat</th><th class="l">Játékos</th><th class="l">Státusz</th><th>Pont/meccs</th><th>Perc</th><th>Hatás</th><th class="l">Mióta</th><th class="l">Megjegyzés</th></tr></thead><tbody id="itb"></tbody></table></div></section>
@@ -2374,6 +2726,38 @@ function build(){
   document.querySelectorAll('th[data-k]').forEach(th=>th.onclick=()=>{const k=th.dataset.k;tsD=(tsK===k)?-tsD:(k==='name'||k==='rank'||k==='d'||k==='pa'||k==='inj_pts'?1:-1);tsK=k;renderTeams();});
 }
 
+function until(ts){const m=Math.round((ts*1000-Date.now())/60000);return m<=0?'kezdődik':m<60?m+' perc múlva':m<2880?Math.floor(m/60)+' ó '+(m%60)+' p múlva':Math.round(m/1440)+' nap múlva';}
+function renderExp(){
+  const L=S.games.filter(g=>g.state==='pre');
+  $('#etb').innerHTML=L.length?L.map(g=>{const f=g.final,x=g.exp,m=g.market,win=f.margin>0?g.home:g.away;
+   return `<tr class="ck" onclick="openG('${g.id}')"><td class="l">${esc(g.time)}<div class="note">${until(g.ts)}${g.pre?' · előszezon':''}</div></td>
+   <td class="l">${logo(g.away)}${esc(g.away.short)}</td><td class="big">${nf(f.ap,1)}</td><td class="l">${logo(g.home)}${esc(g.home.short)}</td><td class="big">${nf(f.hp,1)}</td>
+   <td class="big">${nf(f.total,1)}</td><td>${nf(g.models.stat.total,1)}</td><td>${m&&m.total?nf(m.total,1):'–'}</td><td>${x?nf(x.pace,1):'–'}</td>
+   <td>${x?nf(x.ortg_a,1)+' / '+nf(x.ortg_h,1):'–'}</td><td class="l"><b>${esc(win.abbr)}</b> ${p0(Math.max(f.p,1-f.p))}</td></tr>`;}).join('')
+   :'<tr><td class="l mute" colspan="11">Nincs közelgő meccs.</td></tr>';
+}
+const ADV={eff:['Hatékonyság',[['adj_net','Korr. nettó'],['adj_o','Korr. ORtg'],['adj_d','Korr. DRtg'],['net','Nettó rating'],['ortg','ORtg'],['drtg','DRtg'],['pace','Tempó'],['l10_net','Nettó (utolsó 10)'],['l10_ortg','ORtg (u. 10)'],['l10_drtg','DRtg (u. 10)'],['net_h','Nettó hazai'],['net_a','Nettó idegen'],['pie','PIE %']]],
+ ff:['Four Factors',[['efg','eFG%'],['tov','Labdaeladás %'],['orb','Tám. lepattanó %'],['ftr','Büntető / mezőny'],['o_efg','Ellenfél eFG%'],['o_tov','Kikényszerített eladás %'],['drb','Véd. lepattanó %'],['o_ftr','Ellenfél büntető / mezőny']]],
+ sh:['Dobás',[['ts','TS%'],['fgp','FG%'],['p2','2P%'],['p3','3P%'],['ftp','FT%'],['par3','3-as arány %'],['paint','Festék pont/100'],['fast','Gyorsind. pont/100'],['o_p2','Ellenfél 2P%'],['o_p3','Ellenfél 3P%'],['o_paint','Ell. festék/100'],['o_fast','Ell. gyorsind./100']]],
+ ot:['Egyéb',[['reb','Összes lepattanó %'],['ast','Gólpassz %'],['ast_to','Gólpassz / eladás'],['stl','Labdaszerzés/100'],['blk','Blokk %'],['pf','Fault/100']]]};
+const LOW=new Set(['adj_d','drtg','l10_drtg','tov','o_efg','o_ftr','o_p2','o_p3','o_paint','o_fast','pf']);
+const NETK=new Set(['adj_net','net','l10_net','net_h','net_a']);
+const av=(k,v)=>NETK.has(k)?`<span class="${cls(v)}">${sg(v,1)}</span>`:nf(v,k==='ast_to'?2:1);
+function renderAdv(){
+  const T=S.teams.filter(t=>t.adv),C=ADV[advG][1];
+  $('#atabs').innerHTML=Object.entries(ADV).map(([k,v])=>`<button class="${k===advG?'on':''}" onclick="advG='${k}';advK=ADV['${k}'][1][0][0];advD=LOW.has(advK)?1:-1;renderAdv()">${v[0]}</button>`).join('');
+  $('#ahd').innerHTML='<tr><th class="l">Csapat</th><th>Meccs</th>'+C.map(([k,l])=>`<th style="cursor:pointer" onclick="advD=advK==='${k}'?-advD:(LOW.has('${k}')?1:-1);advK='${k}';renderAdv()">${l}${advK===k?(advD<0?' ▼':' ▲'):''}</th>`).join('')+'</tr>';
+  T.sort((a,b)=>{const x=a.adv[advK],y=b.adv[advK];return x==null?1:y==null?-1:(x-y)*advD;});
+  $('#abd').innerHTML=T.length?T.map(t=>`<tr class="ck" onclick="openT('${t.id}')"><td class="l">${logo(t)}<b>${esc(t.abbr)}</b></td><td class="mute">${t.adv.gp}</td>${C.map(([k])=>`<td>${av(k,t.adv[k])}<span class="rk">${(t.adv.rank||{})[k]??''}</span></td>`).join('')}</tr>`).join('')
+   :'<tr><td class="l mute">Még nincs elég meccsstatisztika.</td></tr>';
+}
+function advCmp(g){
+  const f=t=>(S.teams.find(x=>x.id===t.id)||{}).adv,a=f(g.away),h=f(g.home);if(!a||!h)return '';
+  const K=[...ADV.eff[1].slice(0,8),...ADV.ff[1],ADV.sh[1][0],ADV.sh[1][3]],c=(s,k)=>`<td>${av(k,s[k])}<span class="rk">${(s.rank||{})[k]??''}.</span></td>`;
+  const x=g.exp;
+  return `<h3>Fejlett statisztika</h3>${x?`<div class="note" style="margin-bottom:6px">Erre a meccsre várható: tempó ${nf(x.pace,1)} támadás · ${esc(g.away.abbr)} ORtg ${nf(x.ortg_a,1)} · ${esc(g.home.abbr)} ORtg ${nf(x.ortg_h,1)}. A szürke szám a ligabeli helyezés.</div>`:''}
+   <div class="tw"><table><thead><tr><th class="l">Mutató</th><th>${esc(g.away.abbr)}</th><th>${esc(g.home.abbr)}</th></tr></thead><tbody>${K.map(([k,l])=>`<tr><td class="l">${l}</td>${c(a,k)}${c(h,k)}</tr>`).join('')}</tbody></table></div>`;
+}
 function renderGames(){
   const G=S.games;
   const days=[...new Map(G.map(g=>[g.day,g.day_label])).entries()];
@@ -2396,8 +2780,8 @@ function gcard(g){
   const res=(live||done)?`<div class="res"><b>${esc(g.away.abbr)} ${nf(g.as)} – ${nf(g.hs)} ${esc(g.home.abbr)}</b> <span class="mute">${esc(g.detail)}</span>${g.hit==null?'':g.hit?' <span class="pos">✓ eltalálva</span>':' <span class="neg">✗ nem jött be</span>'}</div>`:'';
   return `<div class="card game" onclick="openG('${g.id}')">
    <div class="gh"><span class="mute">${esc(g.time)}${g.pre?' · előszezon':''}</span>${top}</div>
-   <div class="tm ${f.margin<0?'win':''}">${logo(g.away)}<div><b>${esc(g.away.name)}</b><div class="role">vendég${g.rest_a===1?' · B2B':''}</div></div><span class="pts">${nf(f.ap)}</span></div>
-   <div class="tm ${f.margin>0?'win':''}">${logo(g.home)}<div><b>${esc(g.home.name)}</b><div class="role">hazai${g.rest_h===1?' · B2B':''}</div></div><span class="pts">${nf(f.hp)}</span></div>
+   <div class="tm ${f.margin<0?'win':''}">${logo(g.away)}<div><b>${esc(g.away.name)}</b><div class="role">vendég${g.rest_a===1?' · B2B':''}</div></div><span class="pts">${nf(f.ap,1)}</span></div>
+   <div class="tm ${f.margin>0?'win':''}">${logo(g.home)}<div><b>${esc(g.home.name)}</b><div class="role">hazai${g.rest_h===1?' · B2B':''}</div></div><span class="pts">${nf(f.hp,1)}</span></div>
    <div class="pbar"><i class="pa" style="width:${(1-ph)*100}%"></i><i class="ph" style="width:${ph*100}%"></i></div>
    <div class="pl"><span>${esc(g.away.abbr)} ${p0(1-ph)}</span><span>Összpont: <b>${nf(f.total,1)}</b></span><span>${esc(g.home.abbr)} ${p0(ph)}</span></div>
    <div class="mk">${m?`Irodák: ${m.n} (${m.n_src} forrás) · ${m.spread_h!=null?esc(g.home.abbr)+' '+sg(m.spread_h,1):''}${m.total?' · O/U '+nf(m.total,1):''}${m.p_h!=null?' · hazai esély '+p0(m.p_h):''}`:'Nincs fogadóirodai vonal'}</div>
@@ -2471,7 +2855,7 @@ function openG(id){
   const g=S.games.find(x=>x.id===id);if(!g)return;
   const f=g.final,H=g.home.abbr,A=g.away.abbr;
   $('#dt').innerHTML=`<div style="font-weight:700;font-size:16px">${esc(g.away.name)} @ ${esc(g.home.name)} ${confB(g.conf)}</div><div class="mute">${esc(g.time)} (magyar idő)${g.pre?' · előszezon':''}${g.state!=='pre'?` · ${esc(A)} ${nf(g.as)} – ${nf(g.hs)} ${esc(H)} ${esc(g.detail)}`:''}</div>`;
-  const order=['rating','season','form','stat','market','final'];
+  const order=['eff','ff','rating','season','form','stat','market','final'];
   const mrows=order.filter(k=>g.models[k]).map(k=>{const m=g.models[k];return `<tr${k==='final'?' style="font-weight:700"':''}><td class="l">${esc(S.model_names[k])}</td>
    <td>${nf(m.ap,1)}</td><td>${nf(m.hp,1)}</td><td>${(m.margin>0?H:A)} ${nf(Math.abs(m.margin),1)}</td><td>${nf(m.total,1)}</td><td>${p0(1-m.p)}</td><td>${p0(m.p)}</td></tr>`;}).join('');
   const brows=g.books.map(b=>`<tr><td class="l">${esc(b.book)} <span class="mute">${esc(b.src||'')}</span></td>
@@ -2479,10 +2863,11 @@ function openG(id){
    <td>${b.spread_h!=null?esc(H)+' '+sg(b.spread_h,1):'–'}</td><td>${evc(b.sp_h,b.ev_sp_h)}</td><td>${evc(b.sp_a,b.ev_sp_a)}</td>
    <td>${b.total?nf(b.total,1):'–'}</td><td>${evc(b.over,b.ev_over)}</td><td>${evc(b.under,b.ev_under)}</td></tr>`).join('');
   const k=(l,v)=>`<div><small>${l}</small><b>${v}</b></div>`;
-  $('#dbody').innerHTML=`<div class="kpi">${k('Becsült eredmény',`${esc(A)} ${nf(f.ap)} – ${nf(f.hp)} ${esc(H)}`)}${k('Győztes',(f.margin>0?esc(H):esc(A))+' '+p0(Math.max(f.p,1-f.p)))}
+  $('#dbody').innerHTML=`<div class="kpi">${k('Várható pont',`${esc(A)} ${nf(f.ap,1)} – ${nf(f.hp,1)} ${esc(H)}`)}${k('Győztes',(f.margin>0?esc(H):esc(A))+' '+p0(Math.max(f.p,1-f.p)))}
    ${k('Összpont',nf(f.total,1))}${k('Különbség',nf(Math.abs(f.margin),1)+' pont')}${k('Pihenőnap',`${esc(A)}: ${g.rest_a??'–'} · ${esc(H)}: ${g.rest_h??'–'}`)}</div>
    <h3>Modellek összevetése</h3>
    <div class="tw"><table><thead><tr><th class="l">Modell</th><th>${esc(A)} pont</th><th>${esc(H)} pont</th><th>Különbség</th><th>Összpont</th><th>${esc(A)} esély</th><th>${esc(H)} esély</th></tr></thead><tbody>${mrows}</tbody></table></div>
+   ${advCmp(g)}
    <h3>Mi mozgatja a becslést</h3>
    <ul>${g.factors.map(x=>`<li>${esc(x.txt)}${x.key==='nodata'?'':` <span class="${cls(x.pts)}">(${esc(H)} szemszögéből ${sg(x.pts,1)} pont)</span>`}</li>`).join('')||'<li class="mute">Nincs külön tényező.</li>'}</ul>
    <h3>Fogadóirodák</h3>
@@ -2513,12 +2898,110 @@ load();setInterval(load,window.STATIC?120000:20000);
 
 
 # ---------------------------------------------------------------------------
+LIVE_BRANCH = "elo"
+
+
+def write_points(engine, out_dir):
+    """state.json, valamint a várható pontok külön, könnyen feldolgozható JSON- és CSV-fájlban."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    txt = engine.state_json()
+    (out / "state.json").write_text(txt, encoding="utf-8")
+    st = json.loads(txt)
+    rows = []
+    for g in st.get("games", []):
+        if g["state"] != "pre":
+            continue
+        f, x, m = g["final"], g.get("exp") or {}, g.get("market") or {}
+        rows.append({"meccs_id": g["id"], "kezdes": datetime.fromtimestamp(g["ts"], TZ).isoformat(timespec="minutes"),
+                     "vendeg": g["away"]["name"], "hazai": g["home"]["name"],
+                     "vendeg_pont": round(f["ap"], 1), "hazai_pont": round(f["hp"], 1), "ossz_pont": round(f["total"], 1),
+                     "ossz_pont_csak_statisztika": round(g["models"]["stat"]["total"], 1), "irodai_vonal": m.get("total"),
+                     "hazai_gyozelem": round(f["p"], 3), "tempo": round(x["pace"], 1) if x else None,
+                     "vendeg_ortg": round(x["ortg_a"], 1) if x else None, "hazai_ortg": round(x["ortg_h"], 1) if x else None})
+    (out / "varhato_pontok.json").write_text(
+        json.dumps({"szamolva": st["status"].get("computed"), "meccsek": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
+    with open(out / "varhato_pontok.csv", "w", encoding="utf-8-sig", newline="") as fh:
+        if rows:
+            w = csv.DictWriter(fh, list(rows[0]), delimiter=";")
+            w.writeheader()
+            w.writerows(rows)
+    return rows
+
+
+def git_publish(src_dir, branch):
+    """A mappa tartalmát egyetlen commitként teszi a megadott ágra. A main ágat és a munkafát nem érinti,
+    és mivel mindig felülírja az ágat, a repó előzménye nem hízik."""
+    if branch in ("main", "master"):
+        raise ValueError("a main ágra az élő mód nem ír")
+    idx = Path(src_dir).resolve().with_name(".elo-index")
+    idx.unlink(missing_ok=True)
+    env = {**os.environ, "GIT_INDEX_FILE": str(idx)}
+    for who in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{who}_NAME"] = "github-actions[bot]"
+        env[f"GIT_{who}_EMAIL"] = "41898283+github-actions[bot]@users.noreply.github.com"
+
+    def git(*a):
+        r = subprocess.run(["git", *a], env=env, capture_output=True, text=True, timeout=90)
+        if r.returncode:
+            raise RuntimeError(f"git {a[0]}: {r.stderr.strip()[-300:]}")
+        return r.stdout.strip()
+    try:
+        for f in sorted(Path(src_dir).iterdir()):
+            if f.is_file():
+                sha = git("hash-object", "-w", "--no-filters", str(f.resolve()))
+                git("update-index", "--add", "--cacheinfo", f"100644,{sha},{f.name}")
+        commit = git("commit-tree", git("write-tree"), "-m", f"Élő számolás {now_str()}")
+        git("push", "--force", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+    finally:
+        idx.unlink(missing_ok=True)
+
+
+def run_live(engine, out_dir, minutes, every, branch):
+    """Folyamatos számolás: a háttérszálak frissítik az adatokat, itt adott időnként közzétesszük az eredményt."""
+    t_end = time.time() + minutes * 60
+    threading.Thread(target=engine.run, daemon=True).start()
+    t_wait = time.time() + 420        # az első közzététel előtt megvárjuk a szorzókat is, de legfeljebb 7 percig
+    while time.time() < t_wait and not (engine.free_odds_done and "games" in engine.state):
+        if engine.status["phase"].startswith("Hiba"):
+            break
+        time.sleep(1)
+    if "games" not in engine.state:
+        print(f"Nem indult el a számolás: {engine.status['phase']}", *engine.status["errors"], sep="\n")
+        return 1
+    fails = 0
+    while True:
+        t0 = time.time()
+        rows = write_points(engine, out_dir)
+        msg = f"{now_str()} · {len(rows)} meccs"
+        if rows:
+            r = rows[0]
+            msg += f" · következő: {r['vendeg']} {r['vendeg_pont']} – {r['hazai_pont']} {r['hazai']}, össz. {r['ossz_pont']}"
+        if branch:
+            try:
+                git_publish(out_dir, branch)
+                fails = 0
+            except Exception as e:
+                fails += 1
+                msg += f" · közzététel sikertelen ({fails}.): {e}"
+        print(msg, flush=True)
+        if fails >= 6:
+            return 1
+        nxt = t0 + every
+        if nxt >= t_end:
+            return 0
+        time.sleep(max(1.0, nxt - time.time()))
+
+
 def write_static(engine, out_dir):
     out = Path(out_dir)
     (out / "news").mkdir(parents=True, exist_ok=True)
-    (out / "index.html").write_text(HTML.replace("<head>", "<head>\n<script>window.STATIC=true</script>", 1),
-                                    encoding="utf-8")
-    (out / "state.json").write_text(engine.state_json(), encoding="utf-8")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    live = f"https://raw.githubusercontent.com/{repo}/{LIVE_BRANCH}/state.json" if repo else None
+    (out / "index.html").write_text(
+        HTML.replace("<head>", f"<head>\n<script>window.STATIC=true;window.LIVE_URL={json.dumps(live)}</script>", 1),
+        encoding="utf-8")
+    write_points(engine, out_dir)
     for tid, t in engine.teams.items():
         if t.get("nba"):
             (out / "news" / f"{tid}.json").write_text(json.dumps(clean(engine.news_for(tid)), ensure_ascii=False),
@@ -2563,6 +3046,10 @@ def main():
     ap.add_argument("--data", metavar="MAPPA", default="data", help="--build módban az előzmények helye")
     ap.add_argument("--merge-db", metavar="FÁJL",
                     help="egy másik meccsradar.db beolvasztása a --data mappában lévőbe, majd kilép")
+    ap.add_argument("--live", metavar="MAPPA", help="folyamatosan számol, és ebbe a mappába írja a várható pontokat")
+    ap.add_argument("--minutes", type=float, default=335, help="--live módban ennyi percig fut (alapból 335)")
+    ap.add_argument("--publish-every", type=float, default=300, help="--live módban közzététel ennyi másodpercenként")
+    ap.add_argument("--push-branch", metavar="ÁG", help="--live módban erre a git ágra tolja fel az eredményt")
     args = ap.parse_args()
 
     if args.merge_db:
@@ -2582,6 +3069,7 @@ def main():
     if args.demo:
         cfg["pred_file"] = "nba_predikciok_demo.json"
         cfg["db_file"] = "meccsradar_demo.db"
+        cfg["box_file"] = "box_scores_demo.json"
         cfg["sched_refresh_s"] = 60
         cfg["news_refresh_s"] = 300
         cfg["odds_refresh_s"] = 600
@@ -2591,13 +3079,20 @@ def main():
     else:
         src = LiveSource(cfg)
 
-    if args.build:
+    if args.build or args.live:
+        cfg["box_file"] = str(Path(args.data) / cfg["box_file"])
         cfg["pred_file"] = str(Path(args.data) / ("nba_predikciok_demo.json" if args.demo else "nba_predikciok.json"))
         cfg["db_file"] = str(Path(args.data) / ("meccsradar_demo.db" if args.demo else "meccsradar.db"))
         Path(args.data).mkdir(parents=True, exist_ok=True)
         src.name += " · GitHub Actions"
+        if args.live:
+            cfg["odds_api_key"] = ""    # a havi kreditkeretet a félórás futás használja, itt a mentett szorzók élnek
         engine = Engine(src, cfg)
         engine.load_cache(args.data)
+        if args.live:
+            engine.status["live"] = True
+            print(f"NBA Meccsradar – folyamatos számolás {args.minutes:g} percig ({now_str()})", flush=True)
+            raise SystemExit(run_live(engine, args.live, args.minutes, args.publish_every, args.push_branch))
         print(f"NBA Meccsradar – egyszeri futás ({now_str()})", flush=True)
         try:
             engine.run_once()
